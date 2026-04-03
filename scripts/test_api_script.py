@@ -26,7 +26,8 @@ def get_chart_schema() -> dict:
     :return: The API response.
     :rtype: dict
     """
-    pass
+    response = requests.get(f"{API_BASE_URL}/app/chart-schema/")
+    return response.json()
 
 def transform_chart_to_json() -> dict:
     """
@@ -35,7 +36,68 @@ def transform_chart_to_json() -> dict:
     :return: The JSON object of the chart.
     :rtype: dict
     """
-    pass
+    chart_path = "data/medical_chart.txt"
+    with open(chart_path, "r") as f:
+        raw = f.read()
+
+    # Split into blocks by blank lines; reassemble into note sections.
+    # Each note section starts with an ALL-CAPS title line, followed by
+    # "Note ID: <id>", then zero or more content lines.
+    lines = raw.splitlines()
+
+    notes = []
+    case_id = None
+    i = 0
+
+    while i < len(lines):
+        line = lines[i].strip()
+
+        # Detect an ALL-CAPS title (non-empty, no lowercase letters)
+        if line and line == line.upper() and any(c.isalpha() for c in line):
+            title = line
+            i += 1
+
+            # Skip blank lines between title and Note ID
+            while i < len(lines) and not lines[i].strip():
+                i += 1
+
+            # Expect "Note ID: ..."
+            if i < len(lines) and lines[i].strip().startswith("Note ID:"):
+                note_id = lines[i].strip().split("Note ID:", 1)[1].strip()
+                if case_id is None:
+                    # Extract case_id from the note_id suffix (e.g. "note-meta-case12" -> "case12")
+                    parts = note_id.rsplit("-", 1)
+                    if len(parts) == 2:
+                        case_id = parts[1]
+                i += 1
+
+                # Collect content lines until next ALL-CAPS title or EOF
+                content_lines = []
+                while i < len(lines):
+                    next_line = lines[i].strip()
+                    # Stop if we hit another ALL-CAPS title
+                    if (next_line and next_line == next_line.upper()
+                            and any(c.isalpha() for c in next_line)):
+                        break
+                    content_lines.append(lines[i].rstrip())
+                    i += 1
+
+                content = "\n".join(content_lines).strip()
+                notes.append({
+                    "note_id": note_id,
+                    "title": title,
+                    "content": content,
+                })
+            else:
+                # No Note ID line found; skip
+                continue
+        else:
+            i += 1
+
+    return {
+        "case_id": case_id,
+        "notes": notes,
+    }
 
 def upload_chart() -> dict:
     """
@@ -44,7 +106,13 @@ def upload_chart() -> dict:
     :return: The API response.
     :rtype: dict
     """
-    pass
+    payload = transform_chart_to_json()
+    response = requests.post(
+        f"{API_BASE_URL}/app/upload-chart/",
+        json=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    return response.json()
 
 def list_charts() -> dict:
     """
@@ -53,7 +121,8 @@ def list_charts() -> dict:
     :return: The API response.
     :rtype: dict
     """
-    pass
+    response = requests.get(f"{API_BASE_URL}/app/charts/")
+    return response.json()
 
 def code_chart() -> dict:
     """
