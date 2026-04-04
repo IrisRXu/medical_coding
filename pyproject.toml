@@ -32,4 +32,6 @@ dependencies = [
     "sentence-transformers>=5.1.0",
     "tiktoken>=0.12.0",
     "uvicorn[standard]==0.30.6",
+    "rank-bm25>=0.2.2",
+    "nltk>=3.9.4",
 ]
