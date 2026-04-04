@@ -472,7 +472,7 @@ Rules:
 Note: {note}
 Candidates: {candidates}
 
-Return JSON only: {{"code": "G40309", "reasoning": "..."}}"}
+Return JSON only: {{"code": "G40309", "reasoning": "..."}}
 If no code applies, return: {{"code": null, "reasoning": "..."}}"""
 
 _ONE_SHOT_PROMPT = """You are a medical coder. Given a clinical note and candidate ICD-10 codes, \

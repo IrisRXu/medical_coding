@@ -244,7 +244,7 @@ def evaluate_coding_accuracy() -> dict:
 
     resp = requests.post(
         f"{API_BASE_URL}/app/code-chart/",
-        json={"case_id": gold["chart_id"], "prompt_variant": "zero_shot", "k": 10},
+        json={"case_id": gold["chart_id"], "prompt_variant": "three_shot", "k": 5},
         headers={"Content-Type": "application/json"},
     )
     if not resp.ok or not resp.text.strip():
@@ -346,9 +346,9 @@ def build_output() -> str:
     print("--------------------------------")
     print()
 
-    print("5. Code Chart:")
-    print()
-    print(code_chart())
+    # print("5. Code Chart:")
+    # print()
+    # print(code_chart())
 
     print()
     print("--------------------------------")
