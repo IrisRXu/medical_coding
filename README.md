@@ -30,7 +30,7 @@ ai-coding-mvp/
 
 ## Setup and Usage
 
-**Prerequisites:** Python 3.13+, `uv`, `task` (Taskfile runner), and an `OPENAI_API_KEY` set in a `.env` file at the project root or exported in the shell.
+prereqs: Python 3.13+, `uv`, `task` (Taskfile runner), and an `OPENAI_API_KEY` set in a `.env` file at the project root or exported in the shell.
 
 ```bash
 # Install dependencies
@@ -130,7 +130,7 @@ Results from all queried collections are merged and re-sorted globally by L2 sco
 
 BM25 returns a score per code (higher = better match). Top-k are returned sorted descending.
 
-**Dense vs. BM25:** Dense retrieval generally outperforms BM25 on this dataset because clinical note language is paraphrastic — a note saying "pill-rolling tremor" must match a code description saying "Parkinson's disease". Semantic embeddings bridge that gap; BM25 can only match on shared stems. BM25 performs better when the note contains exact technical terminology that appears verbatim in the code description. Note that notes used for BM25 retrieval do not pass through the LLM pre-filter. In practice, dense retrieval with the LLM pre-filter produces higher hierarchical F1 because the pre-filter suppresses off-topic content that confuses keyword matching.
+**Dense vs. BM25:** Dense retrieval generally performs better BM25 on this dataset because clinical note language is often paraphrased, rather than using the exact language— a note saying "pill-rolling tremor" needs to match a code description saying "Parkinson's disease". Semantic embeddings bridge that gap. BM25 can only match on shared stems. BM25 performs better when the note contains exact technical terminology that appears verbatim in the code description (eg. pmh). Note that notes used for BM25 retrieval do not pass through the LLM pre-filter. Dense retrieval with the LLM pre-filter produces higher hierarchical F1 because the pre-filter suppresses off-topic content that confuses keyword matching.
 
 ### LLM Pre-filter
 
@@ -142,7 +142,9 @@ The pre-filter is applied to solve two problems observed with dense retrieval al
 
 ### Prefix Expansion
 
-After dense retrieval returns top-k candidates, `expand_candidates_by_prefix()` identifies the most common 4-character dot-stripped prefix and pulls **every code** under that prefix. This step is added due to an issue observed with Assessment code, where the retrieved codes are around the neighborhood of G40.3X or G40.4X, but the exact target is never retrieved due to low direct semantic similarity. This ensures the LLM reranker sees the full specificity ladder (G40.309, G40.301, G40.311, etc.) rather than only whichever sub-codes happened to rank in the top-10. I'm not sure if this case is specific to the given example or widely observed. 
+After dense retrieval returns top-k candidates, `expand_candidates_by_prefix()` identifies the most common 4-character dot-stripped prefix and pulls **every code** under that prefix. This step is added due to an issue observed with Assessment code, where the retrieved codes are around the neighborhood of G40.3X or G40.4X, but the exact target is never retrieved due to low direct semantic similarity. This ensures the LLM reranker sees the full specificity ladder (G40.309, G40.301, G40.311, etc.) rather than only whichever sub-codes happened to rank in the top-10. I'm not sure if this case is specific to the given example or widely observed. If this is a rare case, then prefix expansion may be redundant. 
+
+Prefix expansion step also removes candidate codes that are not billable.
 
 ### LLM Reranker
 
@@ -184,6 +186,23 @@ Scores are computed by `evaluate_coding_accuracy()` against `data/gold_standard.
 Scoring weights: exact match = 1.0, one level up = 0.5, two levels up = 0.25, no match = 0.0.
 
 *(Run `task test-api` to generate current scores — results vary by LLM response and depend on the OpenAI API.)*
+
+**Dense retrieval, three shot reranking**
+
+{'exact': {'precision': 0.4, 'recall': 0.5714, 'f1': 0.4706}, 'hierarchical': {'precision': 0.45, 'recall': 0.6071, 'f1': 0.5169}, 'per_note': {
+    'note-hpi-case12': {'predicted': 'G20B2', 'gold': 'G20A2', 'exact_score': 0.0, 'hierarchical_score': 0.0}, 
+    'note-pmh-case12': {'predicted': 'G20', 'gold': 'G20', 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-exam-case12': {'predicted': 'G20', 'gold': 'G20A2', 'exact_score': 0.0, 'hierarchical_score': 0.25}, 'note-diag-case12': {'predicted': 'G5603', 'gold': 'G4733', 'exact_score': 0.0, 'hierarchical_score': 0.0}, 'note-assess-case12': {'predicted': 'G40309', 'gold': 'G40309', 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-prior-case12': {'predicted': None, 'gold': None, 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-adversarial-case12': {'predicted': None, 'gold': None, 'exact_score': 1.0, 'hierarchical_score': 1.0}}}
+
+Error cases seem to stem from the reranking step. For next steps, I would examine error cases and improve prompting.
+--------------------------------
+
+**Dense retrieval, Reranker Prompt Comparison**
+
+{'zero_shot': {'exact': {'precision': 0.25, 'recall': 0.4286, 'f1': 0.3158}, 'hierarchical': {'precision': 0.3125, 'recall': 0.4643, 'f1': 0.3736}}, 'one_shot': {'exact': {'precision': 0.0, 'recall': 0.2857, 'f1': 0.0}, 'hierarchical': {'precision': 0.0, 'recall': 0.2857, 'f1': 0.0}}, 'three_shot': {'exact': {'precision': 0.4, 'recall': 0.5714, 'f1': 0.4706}, 'hierarchical': {'precision': 0.45, 'recall': 0.6071, 'f1': 0.5169}}}
+
+Three-shot performs better than one-shot and zero-shot
+
+
 
 **Exact-match vs. hierarchical gap:** A gap between exact-match F1 and hierarchical F1 indicates the pipeline is selecting codes at the correct chapter or sub-chapter level but failing to reach the most specific sub-code. This is expected: prefix expansion provides the full specificity ladder but the reranker must distinguish e.g. G40.309 (unspecified, not intractable) from G40.319 (intractable) based on note language alone. A larger gap signals the retrieval stage is correct but the reranker needs more clinical context to resolve sub-code specificity.
 

@@ -274,19 +274,22 @@ def compare_reranker_prompts() -> dict:
     """
     gold, scoring, normalized_annotations = _load_gold_standard()
 
+    # Single endpoint call: retrieval is shared, only reranker prompt varies
+    resp = requests.post(
+        f"{API_BASE_URL}/app/compare-reranker/",
+        json={"case_id": gold["chart_id"], "k": 5},
+        headers={"Content-Type": "application/json"},
+    )
+    if not resp.ok or not resp.text.strip():
+        raise RuntimeError(f"compare-reranker failed [{resp.status_code}]: {resp.text!r}")
+    compare_response = resp.json()
+
     results = {}
     for variant in ("zero_shot", "one_shot", "three_shot"):
-        coding_response = requests.post(
-            f"{API_BASE_URL}/app/code-chart/",
-            json={"case_id": gold["chart_id"], "prompt_variant": variant, "k": 10},
-            headers={"Content-Type": "application/json"},
-        ).json()
-
         predictions = {
-            r["note_id"]: r["assigned_code"]
-            for r in coding_response.get("results", [])
+            r["note_id"]: r[variant]["assigned_code"]
+            for r in compare_response.get("results", [])
         }
-
         scored = _score_predictions(predictions, scoring, normalized_annotations)
         results[variant] = {
             "exact": scored["exact"],
@@ -346,9 +349,9 @@ def build_output() -> str:
     print("--------------------------------")
     print()
 
-    # print("5. Code Chart:")
-    # print()
-    # print(code_chart())
+    print("5. Code Chart:")
+    print()
+    print(code_chart())
 
     print()
     print("--------------------------------")
