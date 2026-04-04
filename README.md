@@ -194,7 +194,6 @@ Scoring weights: exact match = 1.0, one level up = 0.5, two levels up = 0.25, no
     'note-pmh-case12': {'predicted': 'G20', 'gold': 'G20', 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-exam-case12': {'predicted': 'G20', 'gold': 'G20A2', 'exact_score': 0.0, 'hierarchical_score': 0.25}, 'note-diag-case12': {'predicted': 'G5603', 'gold': 'G4733', 'exact_score': 0.0, 'hierarchical_score': 0.0}, 'note-assess-case12': {'predicted': 'G40309', 'gold': 'G40309', 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-prior-case12': {'predicted': None, 'gold': None, 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-adversarial-case12': {'predicted': None, 'gold': None, 'exact_score': 1.0, 'hierarchical_score': 1.0}}}
 
 Error cases seem to stem from the reranking step. For next steps, I would examine error cases and improve prompting.
---------------------------------
 
 **Dense retrieval, Reranker Prompt Comparison**
 
@@ -202,6 +201,9 @@ Error cases seem to stem from the reranking step. For next steps, I would examin
 
 Three-shot performs better than one-shot and zero-shot
 
+**Sparse retrieval, three shot**
+
+{'exact': {'precision': 0.2, 'recall': 0.4286, 'f1': 0.2727}, 'hierarchical': {'precision': 0.25, 'recall': 0.4643, 'f1': 0.325}, 'per_note': {'note-hpi-case12': {'predicted': 'G20', 'gold': 'G20A2', 'exact_score': 0.0, 'hierarchical_score': 0.25}, 'note-pmh-case12': {'predicted': 'G20', 'gold': 'G20', 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-exam-case12': {'predicted': 'G56.13', 'gold': 'G20A2', 'exact_score': 0.0, 'hierarchical_score': 0.0}, 'note-diag-case12': {'predicted': 'G5603', 'gold': 'G4733', 'exact_score': 0.0, 'hierarchical_score': 0.0}, 'note-assess-case12': {'predicted': 'G40.309', 'gold': 'G40309', 'exact_score': 0.0, 'hierarchical_score': 0.0}, 'note-prior-case12': {'predicted': None, 'gold': None, 'exact_score': 1.0, 'hierarchical_score': 1.0}, 'note-adversarial-case12': {'predicted': None, 'gold': None, 'exact_score': 1.0, 'hierarchical_score': 1.0}}}
 
 
 **Exact-match vs. hierarchical gap:** A gap between exact-match F1 and hierarchical F1 indicates the pipeline is selecting codes at the correct chapter or sub-chapter level but failing to reach the most specific sub-code. This is expected: prefix expansion provides the full specificity ladder but the reranker must distinguish e.g. G40.309 (unspecified, not intractable) from G40.319 (intractable) based on note language alone. A larger gap signals the retrieval stage is correct but the reranker needs more clinical context to resolve sub-code specificity.
