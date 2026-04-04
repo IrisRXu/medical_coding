@@ -217,7 +217,7 @@ _FILTER_PROMPT_TEMPLATE = """From this clinical note, extract ONLY quotes that d
 
 Exclude anything negated, resolved, family history, or pre-existing and unchanged.
 
-Also identify which ICD-10 G-code clusters are relevant from this list:
+For each active quote, identify the single most relevant ICD-10 G-code cluster from this list:
 - g00_g09: meningitis, encephalitis, CNS infections
 - g10_g14: huntington's, systemic atrophies
 - g20_g26: parkinson's, movement disorders, tremor
@@ -234,21 +234,21 @@ Note: {note_content}
 
 Return JSON only:
 {{
-    "active_quotes": [
-        "",
-        ""
-    ],
-    "relevant_clusters": [""]
+    "findings": [
+        {{"quote": "...", "cluster": "g40_g47"}},
+        {{"quote": "...", "cluster": "g20_g26"}}
+    ]
 }}"""
 
 
-def _extract_active_context(note_text: str) -> tuple[str, list[str]]:
+def _extract_active_context(note_text: str) -> list[tuple[str, str]]:
     """
-    One LLM call: extract active clinical quotes and relevant cluster names.
+    One LLM call: extract active clinical quotes, each paired with its most
+    relevant cluster.
 
     Returns:
-        search_text: active_quotes joined for embedding (falls back to full note if empty)
-        relevant_clusters: list of collection names to search (falls back to all if empty)
+        List of (quote, cluster_name) pairs. Falls back to [(note_text, all_clusters...)]
+        if no findings are returned. Invalid cluster names are dropped.
     """
     prompt = _FILTER_PROMPT_TEMPLATE.format(note_content=note_text)
     response = _get_openai_client().chat.completions.create(
@@ -259,50 +259,54 @@ def _extract_active_context(note_text: str) -> tuple[str, list[str]]:
     )
     parsed = json.loads(response.choices[0].message.content)
 
-    active_quotes: list[str] = parsed.get("active_quotes", [])
-    relevant_clusters: list[str] = parsed.get("relevant_clusters", [])
-
-    # Filter clusters to only valid collection names
     valid_names = {col for _, _, col, _ in CATEGORIES}
-    relevant_clusters = [c for c in relevant_clusters if c in valid_names]
+    findings = [
+        (f["quote"], f["cluster"])
+        for f in parsed.get("findings", [])
+        if f.get("quote", "").strip() and f.get("cluster") in valid_names
+    ]
 
-    search_text = " ".join(q for q in active_quotes if q.strip()) or note_text
-    clusters_to_search = relevant_clusters or [col for _, _, col, _ in CATEGORIES]
-
-    return search_text, clusters_to_search
+    # Fallback: search full note across all clusters
+    if not findings:
+        findings = [(note_text, col) for _, _, col, _ in CATEGORIES]
+    print("active context extraction findings:", findings)
+    return findings
 
 
 def retrieve_candidates(note_text: str, k: int = 10) -> list[dict]:
     """
     Dense retrieval with LLM pre-filter:
-      1. One LLM call extracts active clinical quotes (what to embed) and
-         relevant cluster names (which collections to search).
-      2. Semantic similarity search is run only on the relevant collections
-         using the distilled search text.
-      3. Results are merged and sorted by L2 distance (lower = better).
+      1. One LLM call extracts (quote, cluster) pairs — each active clinical
+         finding is paired with the single most relevant collection.
+      2. Each quote is searched only against its paired cluster.
+      3. Results across all (quote, cluster) pairs are merged, deduplicated
+         by icd_code (keeping the best score), and sorted by L2 distance.
 
     Returns a list of dicts: icd_code, short_description, long_description,
     cluster, score.
     """
     ensure_vector_store()
-    search_text, clusters_to_search = _extract_active_context(note_text)
+    findings = _extract_active_context(note_text)
 
-    all_results = []
-    for collection_name in clusters_to_search:
+    # icd_code → best (lowest L2) result seen so far
+    best: dict[str, dict] = {}
+    for quote, collection_name in findings:
         store = _get_collection(collection_name)
-        results = store.similarity_search_with_score(search_text, k=k)
+        results = store.similarity_search_with_score(quote, k=k)
         for doc, score in results:
-            all_results.append({
-                "icd_code": doc.metadata["icd_code"],
-                "short_description": doc.metadata["short_description"],
-                "long_description": doc.page_content,
-                "cluster": doc.metadata.get("cluster", ""),
-                "score": score,
-            })
+            icd = doc.metadata["icd_code"]
+            if icd not in best or score < best[icd]["score"]:
+                best[icd] = {
+                    "icd_code": icd,
+                    "short_description": doc.metadata["short_description"],
+                    "long_description": doc.page_content,
+                    "cluster": doc.metadata.get("cluster", ""),
+                    "score": score,
+                }
 
     # L2 distance — lower is better; sort ascending
-    all_results.sort(key=lambda x: x["score"])
-    return all_results[:k]
+    all_results = sorted(best.values(), key=lambda x: x["score"])
+    return all_results
 
 
 def _preprocess(text: str) -> list[str]:
@@ -375,6 +379,82 @@ def retrieve_candidates_bm25(note_text: str, k: int = 10) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Prefix expansion: widen candidates to all codes under the dominant prefix
+# ---------------------------------------------------------------------------
+
+from collections import Counter
+
+
+def _dominant_prefix(candidates: list[dict], prefix_length: int = 4) -> str:
+    """
+    Find the most common ICD-10 prefix among retrieved candidates.
+
+    Dots are stripped before taking the prefix so that e.g. "G40.309"
+    becomes "G403" (length-4), matching all G40.3xx codes.
+
+    Args:
+        candidates: list of candidate dicts with an 'icd_code' key.
+        prefix_length: number of dot-stripped characters to use (default 4).
+
+    Returns:
+        The dominant prefix string, e.g. "G403".
+    """
+    prefixes = [c["icd_code"].replace(".", "")[:prefix_length] for c in candidates]
+    return Counter(prefixes).most_common(1)[0][0]
+
+
+def expand_candidates_by_prefix(
+    candidates: list[dict],
+    prefix_length: int = 4,
+) -> list[dict]:
+    """
+    Expand retrieval results to every code that shares the dominant prefix.
+
+    Pipeline:
+      1. Compute the dominant prefix from the top-k retrieval results.
+      2. Load all G codes from CSV.
+      3. Return every code whose dot-stripped icd_code starts with that prefix,
+         formatted as candidate dicts (same schema as retrieve_candidates output).
+
+    This ensures the LLM reranker sees the full specificity ladder
+    (e.g. all G40.3xx sub-codes) rather than only the top-k hits.
+
+    Args:
+        candidates: top-k retrieval results from retrieve_candidates[_bm25].
+        prefix_length: passed through to _dominant_prefix (default 4).
+
+    Returns:
+        List of candidate dicts for the expanded code set.
+    """
+    if not candidates:
+        return candidates
+
+    prefix = _dominant_prefix(candidates[:3], prefix_length)
+    all_codes = _load_g_codes()
+
+    # Start with the original top-k results, keyed by icd_code to avoid duplicates
+    # Filter out non-billable codes from the original candidates too
+    seen = {c["icd_code"] for c in candidates}
+    expanded = [c for c in candidates if c.get("valid_for_transaction", "1") != "0"]
+
+    for code in all_codes:
+        if code["icd_code"] in seen:
+            continue
+        if code["valid_for_transaction"] == "0":
+            continue
+        if code["icd_code"].replace(".", "").startswith(prefix):
+            cluster_result = _cluster_for_code(code["icd_code"])
+            expanded.append({
+                "icd_code": code["icd_code"],
+                "short_description": code["short_description"],
+                "long_description": code["long_description"],
+                "cluster": cluster_result[0] if cluster_result else "",
+                "score": None,  # no retrieval score — expanded from prefix
+            })
+    return expanded
+
+
+# ---------------------------------------------------------------------------
 # LLM Reranker
 # ---------------------------------------------------------------------------
 
@@ -385,12 +465,14 @@ Rules:
 - Negated conditions → no code
 - Resolved conditions → no code
 - Family history → no code
+- Pre-existing conditions showing NEW PROGRESSION or NEW FEATURES → assign code
+- Prioritize the most clinically significant new or newly changed diagnosis
 - Only active, current diagnoses receive a code
 
 Note: {note}
 Candidates: {candidates}
 
-Return JSON only: {{"code": "G40309", "reasoning": "..."}}
+Return JSON only: {{"code": "G40309", "reasoning": "..."}}"}
 If no code applies, return: {{"code": null, "reasoning": "..."}}"""
 
 _ONE_SHOT_PROMPT = """You are a medical coder. Given a clinical note and candidate ICD-10 codes, \
@@ -400,6 +482,8 @@ Rules:
 - Negated conditions → no code
 - Resolved conditions → no code
 - Family history → no code
+- Pre-existing conditions showing NEW PROGRESSION or NEW FEATURES → assign code
+- Prioritize the most clinically significant new or newly changed diagnosis
 - Only active, current diagnoses receive a code
 
 Example:
@@ -426,6 +510,8 @@ Rules:
 - Negated conditions → no code
 - Resolved conditions → no code
 - Family history → no code
+- Pre-existing conditions showing NEW PROGRESSION or NEW FEATURES → assign code
+- Prioritize the most clinically significant new or newly changed diagnosis
 - Only active, current diagnoses receive a code
 
 Example 1 — active diagnosis → code assigned:
@@ -478,7 +564,7 @@ def rerank_candidates(
 
     Args:
         note_text: Raw clinical note text.
-        candidates: List of candidate dicts from retrieve_candidates[_bm25].
+        candidates: List of candidate dicts from retrieve_candidates or retrieve_candidates_bm25.
         prompt_variant: One of "zero_shot", "one_shot", "three_shot".
 
     Returns:

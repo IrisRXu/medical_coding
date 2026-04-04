@@ -19,6 +19,95 @@ def test_api() -> dict:
 
 # Build your script here.
 
+import json as _json
+
+def _load_gold_standard() -> tuple[dict, dict, dict]:
+    """
+    Load and normalize the gold standard file.
+
+    Returns:
+        gold: raw parsed JSON
+        scoring: the scoring weights dict
+        normalized_annotations: note_id → {exact, hierarchy} with dots removed
+    """
+    with open("data/gold_standard.json") as f:
+        gold = _json.load(f)
+
+    def _norm(code):
+        return code.replace(".", "") if code else code
+
+    normalized_annotations = {
+        note_id: {
+            "exact": _norm(ann["exact"]),
+            "hierarchy": [_norm(c) for c in ann["hierarchy"]],
+        }
+        for note_id, ann in gold["annotations"].items()
+    }
+    return gold, gold["scoring"], normalized_annotations
+
+
+def _score_predictions(predictions: dict, scoring: dict, normalized_annotations: dict) -> dict:
+    """
+    Score a note_id → predicted_code map against normalized gold annotations.
+
+    Returns a dict with 'exact' and 'hierarchical' each containing
+    precision, recall, f1, and per_note details.
+    """
+    def _hierarchical(predicted, annotation):
+        gold_exact = annotation["exact"]
+        hierarchy = annotation["hierarchy"]
+        if gold_exact is None:
+            return 1.0 if not predicted else 0.0
+        if not predicted:
+            return 0.0
+        if predicted == gold_exact:
+            return scoring["exact_match"]
+        if predicted in hierarchy:
+            pos = hierarchy.index(predicted)
+            if pos == 1:
+                return scoring["one_level_up"]
+            if pos == 2:
+                return scoring["two_levels_up"]
+        return scoring["no_match"]
+
+    def _exact(predicted, annotation):
+        gold_exact = annotation["exact"]
+        if gold_exact is None:
+            return 1.0 if not predicted else 0.0
+        return 1.0 if predicted == gold_exact else 0.0
+
+    exact_scores = []
+    hier_scores = []
+    for note_id, annotation in normalized_annotations.items():
+        predicted = predictions.get(note_id)
+        exact_scores.append(_exact(predicted, annotation))
+        hier_scores.append(_hierarchical(predicted, annotation))
+
+    def _prf(scores):
+        n = len(scores)
+        recall = sum(scores) / n if n else 0.0
+        predicted_notes = [
+            s for note_id, s in zip(normalized_annotations.keys(), scores)
+            if predictions.get(note_id) is not None
+        ]
+        precision = sum(predicted_notes) / len(predicted_notes) if predicted_notes else 0.0
+        f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+        return {"precision": round(precision, 4), "recall": round(recall, 4), "f1": round(f1, 4)}
+
+    return {
+        "exact": _prf(exact_scores),
+        "hierarchical": _prf(hier_scores),
+        "per_note": {
+            note_id: {
+                "predicted": predictions.get(note_id),
+                "gold": normalized_annotations[note_id]["exact"],
+                "exact_score": exact_scores[i],
+                "hierarchical_score": hier_scores[i],
+            }
+            for i, note_id in enumerate(normalized_annotations.keys())
+        },
+    }
+
 def get_chart_schema() -> dict:
     """
     Get the chart schema from the API.
@@ -131,7 +220,13 @@ def code_chart() -> dict:
     :return: The API response.
     :rtype: dict
     """
-    pass
+    response = requests.post(
+        f"{API_BASE_URL}/app/code-chart/",
+        json={"case_id": "case12", "prompt_variant": "three_shot", "k": 5},
+        headers={"Content-Type": "application/json"},
+    )
+    return response.json()
+
 
 def evaluate_coding_accuracy() -> dict:
     """
@@ -145,7 +240,24 @@ def evaluate_coding_accuracy() -> dict:
     :return: A dictionary containing exact and hierarchical precision, recall, and F1 score.
     :rtype: dict
     """
-    pass
+    gold, scoring, normalized_annotations = _load_gold_standard()
+
+    resp = requests.post(
+        f"{API_BASE_URL}/app/code-chart/",
+        json={"case_id": gold["chart_id"], "prompt_variant": "zero_shot", "k": 10},
+        headers={"Content-Type": "application/json"},
+    )
+    if not resp.ok or not resp.text.strip():
+        raise RuntimeError(f"code-chart failed [{resp.status_code}]: {resp.text!r}")
+    coding_response = resp.json()
+
+    predictions = {
+        r["note_id"]: r["assigned_code"]
+        for r in coding_response.get("results", [])
+    }
+
+    return _score_predictions(predictions, scoring, normalized_annotations)
+
 
 def compare_reranker_prompts() -> dict:
     """
@@ -160,7 +272,28 @@ def compare_reranker_prompts() -> dict:
              each containing precision, recall, and F1 score for that prompt configuration.
     :rtype: dict
     """
-    pass
+    gold, scoring, normalized_annotations = _load_gold_standard()
+
+    results = {}
+    for variant in ("zero_shot", "one_shot", "three_shot"):
+        coding_response = requests.post(
+            f"{API_BASE_URL}/app/code-chart/",
+            json={"case_id": gold["chart_id"], "prompt_variant": variant, "k": 10},
+            headers={"Content-Type": "application/json"},
+        ).json()
+
+        predictions = {
+            r["note_id"]: r["assigned_code"]
+            for r in coding_response.get("results", [])
+        }
+
+        scored = _score_predictions(predictions, scoring, normalized_annotations)
+        results[variant] = {
+            "exact": scored["exact"],
+            "hierarchical": scored["hierarchical"],
+        }
+
+    return results
 
 
 #### #! DO NOT MODIFY THIS CODE #! ####

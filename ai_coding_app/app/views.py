@@ -3,7 +3,8 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.request import Request
 from rest_framework import status
-from .models import TestModel, Chart, ChartNote
+from .models import TestModel, Chart, ChartNote, ICD10Code, NoteCodeAssignment
+from coding_service import retrieve_candidates, expand_candidates_by_prefix, rerank_candidates
 
 #### #! DO NOT MODIFY THIS CODE #! ####
 
@@ -69,3 +70,80 @@ class ChartsView(APIView):
                 "notes": [note.to_dict() for note in chart.notes.all()],
             })
         return Response(charts, status=status.HTTP_200_OK)
+
+
+class CodeChartView(APIView):
+    def post(self, request: Request) -> Response:
+        """
+        Code all notes in a chart using dense retrieval + prefix expansion + LLM reranking.
+
+        Request body:
+            case_id (str): The chart to code.
+            prompt_variant (str, optional): "zero_shot" | "one_shot" | "three_shot". Default: "zero_shot".
+            k (int, optional): Number of retrieval candidates before prefix expansion. Default: 10.
+
+        Response: list of per-note results, each with note_id, assigned code, reasoning,
+                  candidate count, and whether a code was assigned.
+        """
+        data = request.data
+        case_id = data.get("case_id")
+        prompt_variant = data.get("prompt_variant", "zero_shot")
+        k = int(data.get("k", 10))
+
+        try:
+            chart = Chart.objects.prefetch_related("notes").get(case_id=case_id)
+        except Chart.DoesNotExist:
+            return Response({"error": f"Chart '{case_id}' not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        results = []
+        for note in chart.notes.all():
+            # Retrieval → prefix expansion → reranking
+            candidates = retrieve_candidates(note.content, k=k)
+            print(f"retreived candidates {note.note_id}: ")
+            print(candidates)
+            expanded = expand_candidates_by_prefix(candidates)
+            print(f"expanded candidates {note.note_id}: ")
+            print(expanded)
+            rerank_result = rerank_candidates(note.content, expanded, prompt_variant)
+
+            assigned_code = rerank_result["code"]
+            reasoning = rerank_result["reasoning"]
+
+            # Persist assignment
+            if assigned_code:
+                icd_obj, _ = ICD10Code.objects.get_or_create(
+                    icd_code=assigned_code,
+                    defaults={
+                        "short_description": next(
+                            (c["short_description"] for c in expanded if c["icd_code"] == assigned_code), ""
+                        ),
+                        "long_description": next(
+                            (c["long_description"] for c in expanded if c["icd_code"] == assigned_code), ""
+                        ),
+                        "cluster": next(
+                            (c["cluster"] for c in expanded if c["icd_code"] == assigned_code), ""
+                        ),
+                    },
+                )
+                # Retrieval score for the assigned code (None if from expansion)
+                retrieval_score = next(
+                    (c["score"] for c in candidates if c["icd_code"] == assigned_code), None
+                )
+                NoteCodeAssignment.objects.update_or_create(
+                    note=note,
+                    code=icd_obj,
+                    prompt_variant=prompt_variant,
+                    defaults={"score": retrieval_score, "reasoning": reasoning},
+                )
+
+            results.append({
+                "note_id": note.note_id,
+                "title": note.title,
+                "assigned_code": assigned_code,
+                "reasoning": reasoning,
+                "candidates_before_expansion": len(candidates),
+                "candidates_after_expansion": len(expanded),
+            })
+
+        return Response({"case_id": case_id, "prompt_variant": prompt_variant, "results": results},
+                        status=status.HTTP_200_OK)

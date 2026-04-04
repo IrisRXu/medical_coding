@@ -1,5 +1,5 @@
 from django.urls import path
-from .views import TestView, ChartSchemaView, UploadChartView, ChartsView
+from .views import TestView, ChartSchemaView, UploadChartView, ChartsView, CodeChartView
 
 
 urlpatterns = [
@@ -13,4 +13,5 @@ urlpatterns = [
     path("chart-schema/", ChartSchemaView.as_view(), name="chart-schema"),
     path("upload-chart/", UploadChartView.as_view(), name="upload-chart"),
     path("charts/", ChartsView.as_view(), name="charts"),
+    path("code-chart/", CodeChartView.as_view(), name="code-chart"),
 ]
